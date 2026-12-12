@@ -1,0 +1,90 @@
+sweet-ufs-takeover-race (experiment H3b, fullboot-ufs-timeout.md sections 2.2/4): port the
+protective steps of the shim's ufs_takeover_list (shim/ufs.c:513-544) into ufs_take_over_host()
+(bsd/dev/sweet_ufs.c), which currently has none of them: no barrier around the RSR=1 write, no
+UTRLRDY poll after the restart, no stale doorbell/IS cleanup.
+Changes, insertions only in ufs_take_over_host():
+1. __builtin_arm_dsb(0xf) before and after ufs_wr(REG_UTRLRSR, 1) -- the tree's barrier idiom
+   (same file, sui_k_wr / ufs_scsi), equivalent to the shim's "dsb sy" at shim/ufs.c:519,521, so
+   the UTRLBA/UTRLBAU writes are visible before the list starts and the restart is ordered before
+   the readback check that follows.
+2. Poll HCS HCS_UTRLRDY (bit 1) after the base-acceptance readback, bounded by CMD_TIMEOUT_NS
+   (5 s, mach_absolute_time deadline, delay(1) between reads -- the ufs_scsi polled idiom). On
+   gs101 UTRLRDY only follows UTRLRSR (0080 waived the pre-check for exactly this), so the first
+   TEST UNIT READY must not be rung before the bit sets. Timeout prints
+   SWEET UFS: UTRLRDY not set after RSR=1 (hcs 0x%x) and returns EIO.
+3. Stale cleanup on the restarted list, as shim/ufs.c:526-542, before returning (i.e. before the
+   first command is rung): if UTRLDBR is non-zero, write UTRLCLR with the stale mask
+   (su.gs101 ? stale : ~stale, the polarity idiom of the existing timeout branches), poll DBR==0
+   bounded by 1 s (NSEC_PER_SEC, as the shim's 1 s bound); stuck prints
+   SWEET UFS: stale doorbell stuck (dbr 0x%x) and returns EIO, cleared prints
+   SWEET UFS: cleared stale doorbell 0x%x. Then IS: read, and if non-zero write it back
+   (write-1-to-clear, the existing idiom two dozen lines above).
+No new writes to HCE/PHY/UniPro/DME/VS or clocks: the only new register writes are the conditional
+UTRLCLR stale clear and the conditional IS write-1-to-clear above. The pre-takeover checks
+(host ready, DBR==0 else EBUSY, 64-bit DMA gate) and the "host did not take our request list"
+readback are unchanged and still run first.
+ORDER: after 0369. Diffed against the fully applied tree (sweet_ufs.c rebuilt by applying the
+319-patch stack in order, including 0369, then git diff: 44 insertions, 0 deletions).
+Not run on hardware: the boot that exercises it is the coordinator's fullboot run.
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index bb4b7c5..fdd9fa6 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -803,13 +803,57 @@ ufs_take_over_host(void)
+ 	uint64_t list = su.dma_pa + DMA_UTRL;
+ 	ufs_wr(REG_UTRLBA, (uint32_t)list);
+ 	ufs_wr(REG_UTRLBAU, (uint32_t)(list >> 32));
++	/* patch 0370 (H3b): barrier before RSR=1 so the base writes are visible before
++	 * the list starts (shim ufs_takeover_list dsb sy, shim/ufs.c:519). */
++	__builtin_arm_dsb(0xf);
+ 	ufs_wr(REG_UTRLRSR, 1);
++	__builtin_arm_dsb(0xf);
+ 	/* Never ring a doorbell unless the host uses our list. */
+ 	if (ufs_rd(REG_UTRLBA) != (uint32_t)list || ufs_rd(REG_UTRLBAU) != (uint32_t)(list >> 32) ||
+ 	    !(ufs_rd(REG_UTRLRSR) & 1)) {
+ 		printf("SWEET UFS: host did not take our request list\n");
+ 		return EIO;
+ 	}
++	/* patch 0370 (H3b): wait until the host reports the request list ready after
++	 * RSR=1 (HCS UTRLRDY, bit 1); on gs101 it only follows UTRLRSR (see the
++	 * pre-check above), so ringing before it sets races the host. */
++	{
++		uint64_t deadline;
++		nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
++		deadline += mach_absolute_time();
++		while (!(ufs_rd(REG_HCS) & HCS_UTRLRDY)) {
++			if (mach_absolute_time() > deadline) {
++				printf("SWEET UFS: UTRLRDY not set after RSR=1 (hcs 0x%x)\n", ufs_rd(REG_HCS));
++				return EIO;
++			}
++			delay(1);
++		}
++	}
++	/* patch 0370 (H3b): clear any stale doorbell bits that appeared on the
++	 * restarted list and any pending IS bits, as shim ufs_takeover_list does
++	 * (shim/ufs.c:526-542), before the first command is rung. The pre-check
++	 * above already refused a non-zero DBR, so this only catches bits that
++	 * show up after the restart. */
++	{
++		uint32_t stale = ufs_rd(REG_UTRLDBR);
++		if (stale) {
++			ufs_wr(REG_UTRLCLR, su.gs101 ? stale : ~stale);
++			uint64_t sdeadline;
++			nanoseconds_to_absolutetime(NSEC_PER_SEC, &sdeadline);
++			sdeadline += mach_absolute_time();
++			while (ufs_rd(REG_UTRLDBR)) {
++				if (mach_absolute_time() > sdeadline) {
++					printf("SWEET UFS: stale doorbell stuck (dbr 0x%x)\n", ufs_rd(REG_UTRLDBR));
++					return EIO;
++				}
++				delay(1);
++			}
++			printf("SWEET UFS: cleared stale doorbell 0x%x\n", stale);
++		}
++		uint32_t is = ufs_rd(REG_IS);
++		if (is)
++			ufs_wr(REG_IS, is);	/* write-1-to-clear */
++	}
+ 	return 0;
+ }
+ 
