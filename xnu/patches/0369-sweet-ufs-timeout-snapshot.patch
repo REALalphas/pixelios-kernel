@@ -1,0 +1,65 @@
+sweet-ufs-timeout-snapshot (experiment X3, fullboot-ufs-timeout.md section 5): in both timeout
+branches of ufs_scsi() (bsd/dev/sweet_ufs.c) print one snapshot line before the existing
+UTRLCLR + "timed out" line: `SWEET UFS X3: gs101=%d dma_pa=0x%llx is=0x%x ie=0x%x
+utrldbr=0x%x hcs=0x%x upmcrs=%u utrlrdy=%u ocs=0x%x`. The polled branch is the observed
+failure (TEST UNIT READY after takeover, before su.ready, so the 0354 IRQ wait cannot be
+the path taken); the IRQ branch gets the same snapshot for completeness. Printf format
+added verbatim: SWEET UFS X3: gs101=%d dma_pa=0x%llx is=0x%x ie=0x%x utrldbr=0x%x hcs=0x%x upmcrs=%u utrlrdy=%u ocs=0x%x
+dma_sync(DMA_UTRL + slot * sizeof(*utrd), sizeof(*utrd)) runs FIRST: without it the OCS
+byte reads the 0x0f preset written into utrd->dw2 from cache, a false confirmation that
+the device never wrote the descriptor back; after the sync, ocs is what was actually
+written. The snapshot is printed before the existing UTRLCLR write, so utrldbr still
+shows the standing doorbell bit. Reads only: no new register write (IS/IE/UTRLDBR/HCS
+reads, one cache sync), the existing UTRLCLR write and ETIMEDOUT return are unchanged,
+and on the success path nothing runs.
+Reading the line: gs101=0 -> slot 0 was used (H4). upmcrs != 1 with shim cold-init rc=0
+-> link power mode lost/changed in the window between cold-init and attach (H3). dma_pa
+in the precedent 0x880100000-class window with ocs=0x0f after sync -> the descriptor
+fetch never arrived (H1'/link); the plain ">4 GiB" rule decides nothing, it is vacuously
+true on working bluejay too. IS with the UTRCS bit set while the door stands ->
+completion signalling separate from doorbell clearing. HCS UPMCRS is bits 10:8, printed
+decoded and as raw hcs; utrlrdy is HCS_UTRLRDY (bit 1).
+ORDER: after 0368. Nothing after 0354 touches the timeout branches (0358 adds the SSD
+ioctl answers, 0362 the diag stats; neither touches ufs_scsi). Diffed against the fully
+applied tree (sweet_ufs.c rebuilt by applying the stack in order, then git diff).
+Not run on hardware: the boot that exercises it is the coordinator's fullboot run.
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 6fc4876..24be992 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -597,6 +597,17 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 		absolutetime_to_nanoseconds(deadline, &deadline_ns);
+ 		irqw = sui_wait(&sui, &sui_kops, slot_bit, CMD_SPIN_NS, deadline_ns);
+ 		if (irqw == SUI_W_TIMEOUT) {
++			/* patch 0369 (X3): timeout snapshot, reads only. dma_sync FIRST: without it OCS
++			 * reads the 0x0f preset from cache, a false confirmation. Printed before the
++			 * UTRLCLR below so UTRLDBR still shows the standing door. */
++			dma_sync(DMA_UTRL + slot * sizeof(*utrd), sizeof(*utrd));
++			{
++				uint32_t snap_hcs = ufs_rd(REG_HCS);
++				printf("SWEET UFS X3: gs101=%d dma_pa=0x%llx is=0x%x ie=0x%x utrldbr=0x%x hcs=0x%x upmcrs=%u utrlrdy=%u ocs=0x%x\n",
++				    (int)su.gs101, (unsigned long long)su.dma_pa, ufs_rd(REG_IS), ufs_rd(REG_IE),
++				    ufs_rd(REG_UTRLDBR), snap_hcs, (snap_hcs >> 8) & 7u,
++				    (snap_hcs & HCS_UTRLRDY) ? 1u : 0u, utrd->dw2 & 0xff);
++			}
+ 			ufs_wr(REG_UTRLCLR, su.gs101 ? slot_bit : ~slot_bit);
+ 			printf("SWEET UFS: command 0x%02x timed out\n", cdb[0]);
+ 			return ETIMEDOUT;
+@@ -605,6 +616,17 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	while (irqw != SUI_W_DONE && (ufs_rd(REG_UTRLDBR) & slot_bit)) {
+ 		uint64_t now = mach_absolute_time();
+ 		if (now > deadline) {
++			/* patch 0369 (X3): timeout snapshot, reads only. dma_sync FIRST: without it OCS
++			 * reads the 0x0f preset from cache, a false confirmation. Printed before the
++			 * UTRLCLR below so UTRLDBR still shows the standing door. */
++			dma_sync(DMA_UTRL + slot * sizeof(*utrd), sizeof(*utrd));
++			{
++				uint32_t snap_hcs = ufs_rd(REG_HCS);
++				printf("SWEET UFS X3: gs101=%d dma_pa=0x%llx is=0x%x ie=0x%x utrldbr=0x%x hcs=0x%x upmcrs=%u utrlrdy=%u ocs=0x%x\n",
++				    (int)su.gs101, (unsigned long long)su.dma_pa, ufs_rd(REG_IS), ufs_rd(REG_IE),
++				    ufs_rd(REG_UTRLDBR), snap_hcs, (snap_hcs >> 8) & 7u,
++				    (snap_hcs & HCS_UTRLRDY) ? 1u : 0u, utrd->dw2 & 0xff);
++			}
+ 			/* gs101 has an inverted UTRLCLR (write the slot mask); standard hosts want ~mask */
+ 			ufs_wr(REG_UTRLCLR, su.gs101 ? slot_bit : ~slot_bit);
+ 			printf("SWEET UFS: command 0x%02x timed out\n", cdb[0]);
