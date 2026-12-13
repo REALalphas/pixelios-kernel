@@ -1,0 +1,151 @@
+sweet-ufs-tur-retry-sense (experiment, norailsx3g follow-up): in
+sweet_ufs_init() (bsd/dev/sweet_ufs.c), retry TEST UNIT READY until
+GOOD (SCSI status 0), up to 3 attempts (the shim A1 loop's limit),
+and between attempts after a CHECK CONDITION (status 2) fetch
+REQUEST SENSE through the same submit path, printing the sense.
+The GPT success path after a GOOD TUR and the 0374 NOP OUT are
+unchanged.
+Why: on hardware (norailsx3g) NOP OUT rc=0, then TUR CHECK
+CONDITION once (ocs 0x0 upiu 0x21 response 0x1 status 0x2), the
+next TUR GOOD (silent -- a successful ufs_submit prints nothing),
+then the GPT READ(10) CHECK CONDITION again (same ocs/upiu/
+response/status) and panic IOFindBSDRoot: SWEET UFS root
+ufsroot0 unavailable: 5. The pre-0375 TUR loop already retried on
+any error and gated GPT on a GOOD TUR, so this is not "GPT ran
+after a failed TUR": the unit attention evidently survived a GOOD
+TUR and leaked to the first real command (the shim A1 sequence,
+TUR rc=4 then rc=0, never showed it because its next command
+tolerates rc=4). Fetching REQUEST SENSE between TUR attempts
+consumes the attention by a sense fetch instead of a bare TUR
+retry. ufs_submit records the last COMMAND status (resp[7], the
+SCSI status byte of the RESPONSE UPIU) in the new su.status field:
+cleared at the top of every COMMAND submit and set from resp[7]
+after the response dma_sync, both guarded !nop_out, so a timeout
+leaves 0 and never reads as a stale CHECK CONDITION to the retry
+loop (previously the status lived only in the failure printf).
+REQUEST SENSE is a SCSI COMMAND (slot 1 on gs101), submitted via
+ufs_scsi()/ufs_submit(false, ...) exactly as READ(10) is: CDB
+{0x03, 0, 0, 0, 18, 0} (allocation length 18, the fixed-format
+sense size; the driver had no REQUEST SENSE anywhere to copy --
+grep sense/0x03 over sweet_ufs.c was empty), data-in through the
+bounce buffer, chambered by the existing dma_sync. The sense area
+is zeroed before the call so the print is deterministic even if
+the sense itself fails. New print, verbatim: SWEET UFS: REQUEST
+SENSE rc=%d fmt=0x%x key=0x%x asc=0x%x ascq=0x%x (rc is the submit
+errno; fmt = sense[0]; key/asc/ascq are read at the fixed-format
+offsets 2/12/13 and printed raw -- fmt says whether they are in
+fixed positions (0x70) or descriptor positions (0x72: bytes
+1/2/3)). The TUR loop keeps the old retry-on-any-error semantics
+(a timeout still retries TUR, now with no sense fetched, since
+su.status stays 0) and the same exit value (0 on GOOD, else the
+last TUR errno); REQUEST SENSE runs only between attempts, never
+after the third. No new register writes beyond the sense
+command's own doorbell through the existing path (flush+dsb
+included); the 0369/0371/0372 snapshots would fire for a
+timing-out sense in slot 1 like any COMMAND, unchanged.
+Expected discriminator outcomes on the next boot: (a) REQUEST
+SENSE rc=0 with key=0x6 (unit attention; asc 0x29 = power-on/reset)
+then TUR GOOD and the GPT reads proceed -- the attention is
+consumed and the leak is fixed; (b) REQUEST SENSE rc=0 with a
+different key -- the CHECK CONDITION is not a unit attention,
+read the key/asc/ascq; (c) TUR CHECK CONDITION x3 with senses
+between -- the attention is not consumable this way on this
+device; (d) no REQUEST SENSE line after a CHECK CONDITION TUR --
+patch not in the kernel, run does not count. (a) still leaves the
+GPT READ itself as the confirmation: only a successful find
+partition (no 0x28 failure line, init proceeds) counts as fixed.
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 4ee38fa..6de7302 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -166,6 +166,7 @@ static struct {
+ 	uint64_t dma_pa;
+ 	uint8_t lun;
+ 	uint8_t tag;
++	uint8_t status;	/* patch 0375: last COMMAND SCSI status (resp[7]) */
+ 	bool gs101;                             /* Pixel 6a: ADT compatible google,gs101-ufs */
+ 	uint64_t first_block, nblocks;          /* partition, in 4 KiB device blocks */
+ 	uint32_t secsize;                       /* logical sector size for the BSD layer */
+@@ -528,6 +529,10 @@ ufs_submit(bool nop_out, const uint8_t *cdb, unsigned cdb_len, uint32_t len, boo
+ 	assert(len <= BOUNCE_SIZE);
+ 	bzero(utrd, sizeof(*utrd));
+ 	bzero(ucd, sizeof(*ucd));
++	/* patch 0375: cleared per COMMAND, so a timeout below leaves 0 --
++	 * never a stale CHECK CONDITION for the TUR retry loop to sense on. */
++	if (!nop_out)
++		su.status = 0;
+ 
+ 	ucd->cmd[0] = nop_out ? 0x00 : 0x01;      /* NOP OUT vs COMMAND UPIU (patch 0374) */
+ 	ucd->cmd[1] = len ? (write ? 0x20 : 0x40) : 0x00;      /* W: data out, R: data in */
+@@ -730,6 +735,10 @@ ufs_submit(bool nop_out, const uint8_t *cdb, unsigned cdb_len, uint32_t len, boo
+ 		dma_sync(DMA_BOUNCE, len);
+ 	}
+ 
++	/* patch 0375: record the SCSI status for the TUR retry loop (the
++	 * failure print below still reports resp[6]/resp[7] as before). */
++	if (!nop_out)
++		su.status = ucd->resp[7];
+ 	uint32_t ocs = utrd->dw2 & 0xff;
+ 	if (su.gs101 && ocs == 7 && (ucd->resp[6] || ucd->resp[7])) {
+ 		ocs = 0;        /* BROKEN_OCS_FATAL_ERROR: OCS 7 with a response present is a normal completion */
+@@ -770,6 +779,35 @@ ufs_nop_out(void)
+ 	return ufs_submit(true, &dummy, 0, 0, false);
+ }
+ 
++/*
++ * patch 0375: one REQUEST SENSE (CDB 0x03, allocation length 18 --
++ * the fixed-format sense size) in the SCSI slot through ufs_scsi(),
++ * to consume a unit attention reported as CHECK CONDITION. The sense
++ * bytes land in the bounce buffer (the submit path dma_syncs it for
++ * a data-in command); the 18 bytes are zeroed first so the print is
++ * deterministic even if the sense itself fails. Print, verbatim:
++ * SWEET UFS: REQUEST SENSE rc=%d fmt=0x%x key=0x%x asc=0x%x ascq=0x%x
++ * (fmt = sense[0]; in fixed format (0x70) key = sense[2] & 0xf,
++ * asc = sense[12], ascq = sense[13]; a descriptor-format sense
++ * (0x72) carries key/asc/ascq in bytes 1/2/3 instead -- the four
++ * bytes are printed raw in fixed-format positions either way, fmt
++ * says which layout arrived).
++ */
++static int
++ufs_request_sense(void)
++{
++	static const uint8_t sense_cdb[6] = { 0x03, 0, 0, 0, 18, 0 };
++	uint8_t *sense = (uint8_t *)(su.dma + DMA_BOUNCE);
++	int rc;
++
++	bzero(sense, 18);
++	rc = ufs_scsi(sense_cdb, sizeof(sense_cdb), 18, false);
++	printf("SWEET UFS: REQUEST SENSE rc=%d fmt=0x%x key=0x%x asc=0x%x ascq=0x%x\n",
++	    rc, (unsigned)sense[0], (unsigned)(sense[2] & 0xf),
++	    (unsigned)sense[12], (unsigned)sense[13]);
++	return rc;
++}
++
+ /* READ(10) of count device blocks at lba into the bounce buffer. */
+ static int
+ ufs_read_blocks(uint64_t lba, uint32_t count)
+@@ -1311,8 +1349,21 @@ sweet_ufs_init(void)
+ 			printf("SWEET UFS: NOP OUT rc=%d\n", nop_rc);
+ 		}
+ 		static const uint8_t tur[6] = { 0x00 };
+-		/* The first command after the bootloader may report a unit attention. */
+-		for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
++		/* The first command after the bootloader may report a unit
++		 * attention. patch 0375: retry TEST UNIT READY until GOOD,
++		 * up to 3 attempts (the shim A1 loop's limit), and between
++		 * attempts after a CHECK CONDITION (SCSI status 2) fetch
++		 * REQUEST SENSE through the same submit path so the unit
++		 * attention is consumed by a sense fetch. Hardware
++		 * (norailsx3g): TUR CHECK CONDITION once, next TUR GOOD,
++		 * then the GPT READ(10) CHECK CONDITION again -- the
++		 * attention survived a GOOD TUR and leaked to the read. */
++		for (int i = 0; i < 3; i++) {
++			error = ufs_scsi(tur, sizeof(tur), 0, false);
++			if (error == 0 || i == 2)
++				break;
++			if (su.status == 2)
++				(void)ufs_request_sense();
+ 		}
+ 	}
+ 	if (!error) {
