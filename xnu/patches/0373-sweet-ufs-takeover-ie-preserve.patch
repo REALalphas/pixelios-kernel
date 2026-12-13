@@ -1,0 +1,64 @@
+sweet-ufs-takeover-ie-preserve (experiment: shim-vs-XNU takeover discriminator,
+report takeover-diff-analysis.md): in ufs_take_over_host() (bsd/dev/sweet_ufs.c)
+do NOT write IE=0. The shim never writes IE in its takeover
+(shim/ufs.c:513-544 ufs_takeover_list writes only UTRLRSR/UTRLBA/UTRLBAU/
+UTRLCLR/IS); the value in force during every working shim command is the
+cold-init IE=0x470 (soc/google/gs101/shim/ufsinit.c:110 host_enable
+`wr(HCI + 0x24, rd(HCI + 0x24) | 0x470)`; 0x470 = UFSHCD_UIC_MASK per
+soc/google/gs101/docs/07-gs101-ufs-bringup.md:34). The XNU line being removed
+is the only takeover write to a register the shim takeover never writes at
+all (the early IS write below has a shim counterpart after the restart)
+(0028:318
+`ufs_wr(REG_IE, 0); /* polled operation */`, unchanged through the final
+form). X3 hardware snapshots read ie=0x0 at the stuck TUR doorbell
+(hcs=0x10f upmcrs=1 utrlrdy=1, OCS preset after dma_sync), i.e. in the XNU
+context the descriptor is in DRAM correctly (X3D dw0=0x11000000 matches the
+shim formula) yet the host never fetches it; every other takeover step was
+aligned by 0370 (dsb/poll/stale, hardware-eliminated: symptom unchanged).
+This patch is the single remaining one-variable discriminator: delete the
+IE=0 write, leave the early IS write-1-to-clear and everything else as is.
+Reading the result needs no new print: the 0369 X3 line already prints
+ie=. TUR passes the doorbell (no X3 timeout lines) => IE=0 blocked the fetch
+on this unit. TUR still times out x3 with ie!=0 in the X3 line => preserve
+took effect (cold-init ORs 0x470 onto the reset/ABL leftover, so the exact
+non-zero value is not asserted) and the IE candidate is falsified; next
+candidates in the report are the early IS W1C before RSR=0 and the missing
+slot-0 NOP. ie==0x0 in the X3 line means the preserve did not take effect
+(patch not in the kernel) and the boot proves nothing.
+Safety note for the discriminator boot: with IE=0x470 preserved, UIC/error
+IS bits may assert; INTID 564 is not attached in polled mode (0354 arms it
+only after su.ready, and then writes IE:=0x1 itself), and the polled path
+W1C-clears IS per command exactly as the shim does. No new register writes
+are introduced: this patch only removes one. Reset caveat: the 0354 reset
+path clears IE only through sweet_ufs_irq_ie_off/sui_ie_off when its own
+enable flag is set (final sweet_ufs.c:501-504), so in polled mode with IE
+preserved a machine reset may leave IE set; acceptable for a discriminator
+boot, to be handled if this becomes a permanent fix.
+ORDER: after 0372 (next free number in the fork stack; when committed to
+xnu/patches/ the filename is 0373-sweet-ufs-takeover-ie-preserve.patch).
+Diffed against the fully applied tree (bsd/dev/sweet_ufs.c rebuilt in a
+scratch as the after-0371 file plus patch 0372 applied, 1598 lines;
+git diff: 1 deletion of code, 0 other code changes). Verified with
+git apply --check / git apply / git apply -R --check on that reconstruction.
+NOT built, NOT run on hardware, no CI run (analysis+draft task only).
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 2d2b0d3..de4f872 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -845,7 +845,15 @@ ufs_take_over_host(void)
+ 		    su.dma_pa);
+ 		return ENXIO;
+ 	}
+-	ufs_wr(REG_IE, 0);                      /* polled operation */
++	/* patch 0373 (takeover-diff discriminator): do NOT write IE=0 here. The
++	 * shim leaves the cold-init IE (0x470 |=, ufsinit host_enable) untouched
++	 * through its takeover and commands complete; X3 snapshots in the XNU
++	 * context show ie=0x0 at the stuck doorbell. Preserving IE makes the
++	 * takeover writes match the shim's (the 0370 barriers/poll/stale steps
++	 * are already hardware-eliminated). Witness needs no new print: the
++	 * 0369 X3 line reads ie= back at timeout (ie!=0 = preserve took effect,
++	 * candidate falsified; TUR passing = IE=0 was the blocker). 0354
++	 * stage-1 still writes IE:=0x1 at arm time, after su.ready. */
+ 	ufs_wr(REG_IS, ufs_rd(REG_IS));
+ 	ufs_wr(REG_UTRLRSR, 0);
+ 	uint64_t list = su.dma_pa + DMA_UTRL;
