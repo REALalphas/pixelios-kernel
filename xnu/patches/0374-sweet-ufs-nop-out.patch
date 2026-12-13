@@ -1,0 +1,203 @@
+sweet-ufs-nop-out (experiment, takeover-diff-analysis.md K2): in
+sweet_ufs_init() (bsd/dev/sweet_ufs.c), after ufs_take_over_host()
+succeeds and before the TEST UNIT READY loop, ring exactly one
+device-management NOP OUT in slot 0 on gs101, through the existing
+submit path, print its result, and always continue to TUR regardless
+of that result.
+Why: the working shim sequence (shim/ufs.c ufs_run_attempt, A1
+attempt) is takeover -> NOP OUT slot 0 -> TUR slot 1 x3 -> READ
+CAPACITY, while XNU went straight to TUR slot 1. On hardware the XNU
+TUR doorbell stands (UTRLDBR=0x2, HS link up, OCS preset 0x0f after
+dma_sync: the host never fetches the descriptor) although the same
+descriptors complete in the shim context. K1 (IE=0, patch 0373) is
+hardware-falsified (ie=0x470 preserved, TUR still timed out x3). K2
+is the missing slot-0 NOP: this unit's device may need a
+device-management-nexus transaction after cold init before the SCSI
+nexus fetches. Bluejay runs TUR-first fine, so this is a
+device-specific discriminator, not a claim the sequence is wrong in
+general.
+Shim NOP OUT constants verbatim (shim/ufs.c upiu_submit, and the
+ufs_run_attempt call): enum upiu_type UPIU_NOP_OUT=0x00,
+UPIU_COMMAND=0x01; slot = type==COMMAND ? 1 : 0, tag == slot; call
+with lun=0, cdb=NULL, cdb_len=0, SCSI_DIR_NONE, len=0, byte-gran; UPIU
+header cmd[0]=0x00, cmd[1]=0x00, cmd[2]=lun, cmd[3]=slot=0,
+expected-length bytes cmd[12..15]=0, no CDB bytes; UTRD
+dw0=(1u<<28)|(0<<25)|(1u<<24)=0x11000000, dw1=0, dw2=0x0f preset,
+dw3=0, ucdba/ucdbau = UCD PA, resp=512u<<16|512u=0x02000200
+(byte-granular), prdt=0; doorbell UTRLDBR = 1u<<slot = 0x1; success =
+OCS 0 (with the BROKEN_OCS_FATAL_ERROR correction) and response UPIU
+type 0x20 (UPIU_RESP_NOP_IN), SCSI status bytes not judged for NOP.
+The shim's NOP timeout is 1 s, then dump + ufs_slot_clear + return 0
+from the attempt (the caller tries the next attempt; A1 is the only
+attempt). Deviation here, by design of this experiment: the XNU
+submit path's own 5 s CMD_TIMEOUT_NS poll is reused, a NOP timeout's
+UTRLCLR (slot mask, gs101 polarity) has already cleared slot 0's
+doorbell, and init continues to TUR unconditionally so the TUR
+discriminator still runs and the NOP result stays observable as its
+own line. New print, verbatim: SWEET UFS: NOP OUT rc=%d (rc is the
+submit errno: 0, ETIMEDOUT, or EIO).
+What changes in code (only additions plus the minimal submit-path
+generalization the NOP needs): the ufs_scsi() body becomes
+ufs_submit(bool nop_out, ...) (slot = nop_out ? 0 : gs101 ? 1 : 0;
+cmd[0] = nop_out ? 0x00 : 0x01; tag == slot for NOP OUT, su.tag only
+incremented on the non-gs101 SCSI path as before; success expects
+response 0x20 for NOP OUT and 0x21 for COMMAND, resp[6]/resp[7]
+judged only for COMMAND as in the shim; the 0354 stage-0 sui_ro_cmd
+is skipped for NOP OUT because sui_k_ocs reads the SCSI slot).
+ufs_scsi() remains as a thin wrapper calling ufs_submit(false, ...),
+so every existing caller (READ(10), WRITE(10), SYNCHRONIZE CACHE,
+the TUR loop) keeps its exact previous behavior. New ufs_nop_out()
+passes no CDB (a dummy zero byte keeps the existing cdb[0]
+timeout/failure prints valid), len 0, write false, so the existing
+dw0/resp/prdt formulas yield exactly the shim values above on gs101.
+In sweet_ufs_init() the NOP attempt is gated on su.gs101 (the
+HCI_UTRL_NEXUS_TYPE=0xFFFFFFFE slot split); non-gs101 hosts keep the
+previous sequence untouched. No new register writes beyond the NOP's
+own doorbell: the only new doorbell write is UTRLDBR bit 0 for the
+NOP itself, through the existing path (flush+dsb before it included).
+The 0369/0371/0372 timeout snapshots now also fire for a timing-out
+NOP (slot 0 in the X3 line, utrldbr=0x1); the 0370 takeover and 0373
+IE-preserve lines are untouched.
+Reading the boot: "SWEET UFS: NOP OUT rc=0" then TUR passes the
+doorbell (no X3 timeouts on TUR) => the slot-0 NOP was the missing
+wake-up on this unit, K2 confirmed. NOP rc=0 but TUR still times out
+x3 => the host fetches/completes slot 0 but not slot 1; K2 as a
+wake-up is falsified and the failure localizes to the SCSI-slot
+fetch. NOP rc=ETIMEDOUT (with the slot-0 X3/X3D/X3S snapshot lines
+and the "command 0x00 timed out" line from inside the submit path)
+and TUR still times out => nothing is fetched in the XNU context at
+all; K2 falsified, next candidates per takeover-diff-analysis (early
+IS W1C) / clock-wakeup branches. Absence of the NOP line on a gs101
+boot means this patch is not in the kernel.
+ORDER: after 0373 (next free number in the fork stack; filename
+0374-sweet-ufs-nop-out.patch). Diffed against the fully applied tree
+after 0373 (bsd/dev/sweet_ufs.c rebuilt in a scratch, 1606 lines,
+blob de4f8725; git diff: 65 insertions, 8 deletions, 5 hunks).
+Verified with git apply --check / git apply / git apply -R --check
+on that reconstruction. Not run on hardware: the boot is the
+coordinator's.
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index de4f872..4ee38fa 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -504,14 +504,22 @@ sweet_ufs_irq_ie_off(void)
+ }
+ 
+ /*
+- * One SCSI command in slot 0, data (if any) to/from the bounce buffer
+- * (to the device when write is set). Returns 0 or an errno.
++ * patch 0374: one UFS transaction through the existing submit path.
++ * nop_out=false: a SCSI COMMAND UPIU (cmd[0]=0x01), data (if any)
++ * to/from the bounce buffer (to the device when write is set), in the
++ * SCSI slot (gs101: 1, others: 0). nop_out=true: a device-management
++ * NOP OUT UPIU (cmd[0]=0x00, no CDB, no data) in slot 0, as the shim's
++ * first transaction after cold init (shim/ufs.c upiu_submit: type
++ * UPIU_NOP_OUT=0x00 takes slot 0, UPIU_COMMAND=0x01 takes slot 1, tag
++ * == slot; dw0=0x11000000 for a no-data transaction, dw2 preset 0x0f,
++ * resp byte-granular 0x02000200 on gs101). ufs_scsi() below is the
++ * unchanged SCSI entry point. Returns 0 or an errno.
+  */
+ static int
+-ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
++ufs_submit(bool nop_out, const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ {
+ 	/* gs101: HCI_UTRL_NEXUS_TYPE is 0xFFFFFFFE, slot 0 is device management only: SCSI uses slot 1 */
+-	const unsigned slot = su.gs101 ? 1 : 0;
++	const unsigned slot = nop_out ? 0 : (su.gs101 ? 1 : 0);
+ 	const uint32_t slot_bit = 1u << slot;
+ 	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL) + slot;
+ 	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
+@@ -521,10 +529,12 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	bzero(utrd, sizeof(*utrd));
+ 	bzero(ucd, sizeof(*ucd));
+ 
+-	ucd->cmd[0] = 0x01;                     /* COMMAND UPIU */
++	ucd->cmd[0] = nop_out ? 0x00 : 0x01;      /* NOP OUT vs COMMAND UPIU (patch 0374) */
+ 	ucd->cmd[1] = len ? (write ? 0x20 : 0x40) : 0x00;      /* W: data out, R: data in */
+ 	ucd->cmd[2] = su.lun;
+-	ucd->cmd[3] = su.gs101 ? (uint8_t)slot : ++su.tag;
++	/* patch 0374: tag == slot for NOP OUT (0) and for gs101 SCSI (1), as in
++	 * the shim; only the non-gs101 SCSI path increments su.tag. */
++	ucd->cmd[3] = nop_out ? (uint8_t)slot : (su.gs101 ? (uint8_t)slot : ++su.tag);
+ 	ucd->cmd[12] = (uint8_t)(len >> 24);
+ 	ucd->cmd[13] = (uint8_t)(len >> 16);
+ 	ucd->cmd[14] = (uint8_t)(len >> 8);
+@@ -692,7 +702,10 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 		}
+ 	}
+ 	__builtin_arm_dsb(0xf);
+-	sui_ro_cmd(&sui, &sui_kops);            /* patch 0354, stage 0 only (returns at once otherwise): READ IS before the write below, count UTRCS set, OCS still 0x0f */
++	/* patch 0374: sui_ro_cmd reads the SCSI slot's OCS (sui_k_ocs), so it must not run for a slot-0 NOP OUT */
++	if (!nop_out) {
++		sui_ro_cmd(&sui, &sui_kops);        /* patch 0354, stage 0 only (returns at once otherwise): READ IS before the write below, count UTRCS set, OCS still 0x0f */
++	}
+ 	if (irqw == SUI_W_DONE && os_atomic_load(&sui.armed, acquire)) {
+ 		sui_ack(&sui, &sui_kops);       /* patch 0354: READ only, any non-UTRCS IS bit is logged; the ISR is the only IS writer while armed */
+ 	} else {
+@@ -721,7 +734,11 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	if (su.gs101 && ocs == 7 && (ucd->resp[6] || ucd->resp[7])) {
+ 		ocs = 0;        /* BROKEN_OCS_FATAL_ERROR: OCS 7 with a response present is a normal completion */
+ 	}
+-	if (ocs || ucd->resp[0] != 0x21 || ucd->resp[6] || ucd->resp[7]) {
++	/* patch 0374: a NOP OUT completes with a NOP IN response (0x20, the shim's
++	 * UPIU_RESP_NOP_IN), not a COMMAND response (0x21); resp[6]/resp[7] are
++	 * SCSI status bytes and are only judged for COMMAND, as in the shim. */
++	if (ocs || ucd->resp[0] != (nop_out ? 0x20 : 0x21) ||
++	    (!nop_out && (ucd->resp[6] || ucd->resp[7]))) {
+ 		printf("SWEET UFS: command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
+ 		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
+ 		return EIO;
+@@ -729,6 +746,30 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	return 0;
+ }
+ 
++/* patch 0374: the unchanged SCSI entry point (all existing callers). */
++static int
++ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
++{
++	return ufs_submit(false, cdb, cdb_len, len, write);
++}
++
++/*
++ * patch 0374: one device-management NOP OUT in slot 0 (tag 0, LUN
++ * su.lun -- 0 at init, as the shim passes 0 -- no CDB, no data), through
++ * the same submit path: same UTRD slot addressing, same flush+dsb
++ * before the doorbell (UTRLDBR bit 0), same 5 s CMD_TIMEOUT_NS poll and
++ * the same timeout UTRLCLR of the rung slot. The dummy byte only keeps
++ * the timeout/failure prints' cdb[0] read valid (it prints 0x00); no
++ * CDB byte is copied (cdb_len is 0, as in the shim's NOP call).
++ */
++static int
++ufs_nop_out(void)
++{
++	static const uint8_t dummy = 0;
++
++	return ufs_submit(true, &dummy, 0, 0, false);
++}
++
+ /* READ(10) of count device blocks at lba into the bounce buffer. */
+ static int
+ ufs_read_blocks(uint64_t lba, uint32_t count)
+@@ -1253,6 +1294,22 @@ sweet_ufs_init(void)
+ 	lck_mtx_lock(&sweet_ufs_lock);
+ 	error = ufs_take_over_host();
+ 	if (!error) {
++		/* patch 0374 (takeover-diff-analysis K2): on gs101 the shim's
++		 * working sequence (ufs_run_attempt, shim/ufs.c:556-576) rings
++		 * one NOP OUT in slot 0 (device-management nexus) after its
++		 * takeover and only then TEST UNIT READY in slot 1; this driver
++		 * went straight to TUR. Ring exactly one NOP OUT first. Its
++		 * result never gates init: rc is printed and execution always
++		 * continues to the TUR loop below (on a NOP timeout the submit
++		 * path has already cleared slot 0's doorbell via UTRLCLR, so
++		 * the TUR attempts start from a cleared doorbell). Gated on
++		 * gs101, the HCI_UTRL_NEXUS_TYPE=0xFFFFFFFE case this slot
++		 * split describes; other hosts keep the previous sequence. */
++		if (su.gs101) {
++			int nop_rc = ufs_nop_out();
++
++			printf("SWEET UFS: NOP OUT rc=%d\n", nop_rc);
++		}
+ 		static const uint8_t tur[6] = { 0x00 };
+ 		/* The first command after the bootloader may report a unit attention. */
+ 		for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
