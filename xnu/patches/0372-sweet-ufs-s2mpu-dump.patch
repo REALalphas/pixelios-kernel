@@ -1,0 +1,109 @@
+sweet-ufs-s2mpu-dump (experiment X3S, descriptor-fetch discriminator after X3D/0371,
+fullboot-ufs-timeout.md sections 2.2/2.4/5): in both timeout branches of ufs_scsi()
+(bsd/dev/sweet_ufs.c) print one additional line AFTER the existing 0369 dma_sync +
+"SWEET UFS X3:" snapshot and the 0371 "SWEET UFS X3D:" line, still before the existing
+UTRLCLR + "timed out" lines:
+`SWEET UFS X3S: ctrl0=0x%x ctrl1=0x%x cfg=0x%x irqenvid=0x%x faultst=0x%x faultlo=0x%x faulthi=0x%x faultinfo=0x%x l1v0g34=0x%x l1v1g34=0x%x`.
+The polled branch is the observed failure (TEST UNIT READY after takeover, before
+su.ready); the IRQ branch (0354) gets the same line for completeness.
+Printf format added verbatim: SWEET UFS X3S: ctrl0=0x%x ctrl1=0x%x cfg=0x%x irqenvid=0x%x faultst=0x%x faultlo=0x%x faulthi=0x%x faultinfo=0x%x l1v0g34=0x%x l1v1g34=0x%x
+Register-map provenance (honest): soc/google/gs101/docs/02-gs101-peripherals.md and
+soc/google/gs101/soc.json (line 40, /wlan/hsi2_s2mpu) give ONLY the base 0x14480000 --
+no register offsets or size for s2mpu_hsi2 there. The offsets used are the in-tree
+shim/wlanh1.c:5-7,17-25 table (its stated source: s2mpu-regs.h): CTRL0 0x00,
+CTRL1 0x04, CFG 0x10, INTERRUPT_ENABLE_PER_VID_SET 0x20, FAULT_STATUS 0x2000,
+FAULT_PA_LOW/HIGH/INFO(0) 0x2004/0x2008/0x2010, L1ENTRY_ATTR(n,m)
+0x4004 + n*0x200 + m*8. CTRL0@0x00 and FAULT_STATUS@0x2000 are corroborated for the
+G3D S2MPU blocks by patch 0102 (reads s[0] and s[0x2000/4]). Values are printed raw:
+if the wlanh1 map does not match this block on this silicon they are garbage, not
+evidence. The two L1 attrs printed are granule 34 (1 GiB granules:
+0x880000000-0x8c0000000, the granule the XNU DMA pool landed in at
+dma_pa=0x8842ac000; shim/wlanh1.h WLAN_H1_GB=34, patch 0174's granule-0x22 guard)
+for VID 0 (offset 0x4114) and VID 1 (offset 0x4314); per wlanh1.c:7 the attr bits
+are bit0 L2TABLE_EN, bit1 RD, bit2 WR.
+Access idiom: ufs_rd()/ufs_wr() are bound to the UFS base (su.regs, mapped from the
+ADT at sweet_ufs_init), so this block maps the S2MPU block itself with
+ml_io_map(0x14480000, 0x10000) -- the extern is already declared in this file since
+0028 -- the same idiom as patches 0102 (sg_map), 0097 and 0087: volatile uint32_t *
+reads after a NULL check. The 0x10000 size is the wlanh1/gen_wlan_h1 reg size for
+this block (tools/gen_wlan_h1.py:16). No XNU patch programs s2mpu_hsi2 or any
+SMMU/SysMMU: grep of the whole patch stack finds the only HSI2-S2MPU mention in
+0134:3 ("NOT done ... the S2MPU HSI2 dump (0x14480000)"), SysMMU reads explicitly
+unimplemented in 0165, and the G3D S2MPU blocks read-only as a gate in 0102/0103 --
+so whatever this prints is the state ABL left (the shim's ufsinit/ufsdiag do not
+touch s2mpu_hsi2 either; only the stage-0 wlan probe wlanh1.c reads it, read-only).
+Reads only: no new register write (one ml_io_map plus ten MMIO reads, or the
+failure line), the existing UTRLCLR writes and ETIMEDOUT returns are unchanged, the
+0369/0370/0371 lines are unchanged, and on the success path nothing runs. The
+ml_io_map call happens only on timeout, under the same lock and printf context as
+the existing snapshot lines (up to 3x per TUR attempt sequence); it maps a fresh
+page each time and never unmaps -- experiment-grade, timeout-path only.
+Reading the line: ctrl0==0 means the unit is disabled/open (the semantics 0103
+gates the GPU job on for G3D, and wlanh1's H1_S2MPU verdict for HSI2) -> the
+descriptor-fetch failure is then NOT the S2MPU. ctrl0!=0 with the granule-34 L1
+attr lacking RD/WR bits -> the DMA-pool granule is closed for that VID and the
+S2MPU cuts the fetch. faultst!=0 with faultlo/faulthi/faultinfo -> a denied access
+was recorded (compare faultlo/hi against dma_pa from the X3 line). Values equal to
+the shim wlanh1 probe of this block (wlan-runH1b saw S2MPU off only in granule
+0x22, patch 0174) close the "XNU path reprograms s2mpu" question negatively,
+matching the grep above; different values would mean something between the shim
+probe and XNU attach changed the block.
+TUR is attempted 3x, so up to three identical X3+X3D+X3S triples precede the timeouts.
+ORDER: after 0371. Diffed against the fully applied tree (sweet_ufs.c rebuilt by
+applying the 321-patch stack in order including 0369/0370/0371, then git diff:
+36 insertions, 0 deletions, 2 identical blocks of 18 lines).
+Not run on hardware: the boot that exercises it is the coordinator's fullboot run.
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 5b77f77..2d2b0d3 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -613,6 +613,24 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 				printf("SWEET UFS X3D: utrdw0=0x%x utrdw1=0x%x utrdw2=0x%x utrdw3=0x%x utrlba=0x%x utrlbau=0x%x\n",
+ 				    utrd->dw0, utrd->dw1, utrd->dw2, utrd->dw3,
+ 				    ufs_rd(REG_UTRLBA), ufs_rd(REG_UTRLBAU));
++				/* patch 0372 (X3S): s2mpu_hsi2 dump, reads only, after dma_sync and the
++				 * X3/X3D lines above: named registers at 0x14480000 (soc.json
++				 * /wlan/hsi2_s2mpu gives only the base; offsets per in-tree
++				 * shim/wlanh1.c:5-7,17-25 [src s2mpu-regs.h], G3D CTRL0/FAULT_STATUS
++				 * corroborated by patch 0102). L1 attrs are granule 34
++				 * (0x880000000-0x8c0000000, DMA pool granule; wlanh1.h WLAN_H1_GB)
++				 * for VID 0/1. Same ml_io_map idiom as patches 0102/0097. */
++				{
++					volatile uint32_t *s2mpu = (volatile uint32_t *)ml_io_map(0x14480000, 0x10000);
++					if (s2mpu != NULL) {
++						printf("SWEET UFS X3S: ctrl0=0x%x ctrl1=0x%x cfg=0x%x irqenvid=0x%x faultst=0x%x faultlo=0x%x faulthi=0x%x faultinfo=0x%x l1v0g34=0x%x l1v1g34=0x%x\n",
++						    s2mpu[0], s2mpu[1], s2mpu[0x10 / 4], s2mpu[0x20 / 4],
++						    s2mpu[0x2000 / 4], s2mpu[0x2004 / 4], s2mpu[0x2008 / 4], s2mpu[0x2010 / 4],
++						    s2mpu[0x4114 / 4], s2mpu[0x4314 / 4]);
++					} else {
++						printf("SWEET UFS X3S: s2mpu ml_io_map(0x14480000) failed\n");
++					}
++				}
+ 			}
+ 			ufs_wr(REG_UTRLCLR, su.gs101 ? slot_bit : ~slot_bit);
+ 			printf("SWEET UFS: command 0x%02x timed out\n", cdb[0]);
+@@ -638,6 +656,24 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 				printf("SWEET UFS X3D: utrdw0=0x%x utrdw1=0x%x utrdw2=0x%x utrdw3=0x%x utrlba=0x%x utrlbau=0x%x\n",
+ 				    utrd->dw0, utrd->dw1, utrd->dw2, utrd->dw3,
+ 				    ufs_rd(REG_UTRLBA), ufs_rd(REG_UTRLBAU));
++				/* patch 0372 (X3S): s2mpu_hsi2 dump, reads only, after dma_sync and the
++				 * X3/X3D lines above: named registers at 0x14480000 (soc.json
++				 * /wlan/hsi2_s2mpu gives only the base; offsets per in-tree
++				 * shim/wlanh1.c:5-7,17-25 [src s2mpu-regs.h], G3D CTRL0/FAULT_STATUS
++				 * corroborated by patch 0102). L1 attrs are granule 34
++				 * (0x880000000-0x8c0000000, DMA pool granule; wlanh1.h WLAN_H1_GB)
++				 * for VID 0/1. Same ml_io_map idiom as patches 0102/0097. */
++				{
++					volatile uint32_t *s2mpu = (volatile uint32_t *)ml_io_map(0x14480000, 0x10000);
++					if (s2mpu != NULL) {
++						printf("SWEET UFS X3S: ctrl0=0x%x ctrl1=0x%x cfg=0x%x irqenvid=0x%x faultst=0x%x faultlo=0x%x faulthi=0x%x faultinfo=0x%x l1v0g34=0x%x l1v1g34=0x%x\n",
++						    s2mpu[0], s2mpu[1], s2mpu[0x10 / 4], s2mpu[0x20 / 4],
++						    s2mpu[0x2000 / 4], s2mpu[0x2004 / 4], s2mpu[0x2008 / 4], s2mpu[0x2010 / 4],
++						    s2mpu[0x4114 / 4], s2mpu[0x4314 / 4]);
++					} else {
++						printf("SWEET UFS X3S: s2mpu ml_io_map(0x14480000) failed\n");
++					}
++				}
+ 			}
+ 			/* gs101 has an inverted UTRLCLR (write the slot mask); standard hosts want ~mask */
+ 			ufs_wr(REG_UTRLCLR, su.gs101 ? slot_bit : ~slot_bit);
