@@ -1,0 +1,60 @@
+sweet-ufs-utrd-dump (experiment X3D, descriptor-fetch discriminator after X3/0370,
+fullboot-ufs-timeout.md sections 2.2/5): in both timeout branches of ufs_scsi()
+(bsd/dev/sweet_ufs.c) print one additional line AFTER the existing 0369 dma_sync and
+"SWEET UFS X3:" snapshot line, still before the existing UTRLCLR + "timed out" lines:
+`SWEET UFS X3D: utrdw0=0x%x utrdw1=0x%x utrdw2=0x%x utrdw3=0x%x utrlba=0x%x utrlbau=0x%x`.
+The polled branch is the observed failure (TEST UNIT READY after takeover, before
+su.ready); the IRQ branch (0354) gets the same line for completeness.
+Printf format added verbatim: SWEET UFS X3D: utrdw0=0x%x utrdw1=0x%x utrdw2=0x%x utrdw3=0x%x utrlba=0x%x utrlbau=0x%x
+Field/register names verified verbatim in the fully applied tree: struct utrd has
+`uint32_t dw0, dw1, dw2, dw3;` (bsd/dev/sweet_ufs.c:143 in the after-0370
+reconstruction), #define REG_UTRLBA 0x50 and #define REG_UTRLBAU 0x54 (:123-124).
+Values printed: utrd->dw0, utrd->dw1, utrd->dw2, utrd->dw3 (already made visible by
+the 0369 dma_sync(DMA_UTRL + slot * sizeof(*utrd), sizeof(*utrd)) that runs first --
+no second sync, order unchanged), ufs_rd(REG_UTRLBA), ufs_rd(REG_UTRLBAU).
+Reads only: no new register write (two MMIO reads), the existing UTRLCLR writes and
+ETIMEDOUT returns are unchanged, the 0369/0370 lines are unchanged, and on the
+success path nothing runs.
+Reading the line: the driver presets utrd->dw0 (DD/category bits) and utrd->dw2
+low byte 0x0f (OCS invalid) before ringing the door; X3 already showed ocs=0x0f
+after sync at dma_pa=0x8842ac000 with the door standing. utrdw0..3 unchanged at
+timeout means no host write-back of the descriptor was observed either (fetch never
+arrived, or arrived without write-back); any word differing from the driver preset
+means the host did touch the descriptor in memory. utrlba/utrlbau re-read at
+timeout time (takeover read them back at RSR=1) shows the request-list base the
+host is actually using at the door -- compare with su.dma_pa + DMA_UTRL from X3.
+TUR is attempted 3x, so up to three identical X3+X3D pairs precede the timeouts.
+ORDER: after 0370. Diffed against the fully applied tree (sweet_ufs.c rebuilt by
+applying the 320-patch stack in order including 0369/0370, then git diff:
+12 insertions, 0 deletions, 2 identical blocks of 6 lines).
+Not run on hardware: the boot that exercises it is the coordinator's fullboot run.
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index fdd9fa6..5b77f77 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -607,6 +607,12 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 				    (int)su.gs101, (unsigned long long)su.dma_pa, ufs_rd(REG_IS), ufs_rd(REG_IE),
+ 				    ufs_rd(REG_UTRLDBR), snap_hcs, (snap_hcs >> 8) & 7u,
+ 				    (snap_hcs & HCS_UTRLRDY) ? 1u : 0u, utrd->dw2 & 0xff);
++				/* patch 0371 (X3D): descriptor dump, reads only, after dma_sync and the X3 line
++				 * above: raw UTRD words plus the UTRLBA/UTRLBAU base the host is actually
++				 * using. Discriminates descriptor fetch (see patch header). */
++				printf("SWEET UFS X3D: utrdw0=0x%x utrdw1=0x%x utrdw2=0x%x utrdw3=0x%x utrlba=0x%x utrlbau=0x%x\n",
++				    utrd->dw0, utrd->dw1, utrd->dw2, utrd->dw3,
++				    ufs_rd(REG_UTRLBA), ufs_rd(REG_UTRLBAU));
+ 			}
+ 			ufs_wr(REG_UTRLCLR, su.gs101 ? slot_bit : ~slot_bit);
+ 			printf("SWEET UFS: command 0x%02x timed out\n", cdb[0]);
+@@ -626,6 +632,12 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 				    (int)su.gs101, (unsigned long long)su.dma_pa, ufs_rd(REG_IS), ufs_rd(REG_IE),
+ 				    ufs_rd(REG_UTRLDBR), snap_hcs, (snap_hcs >> 8) & 7u,
+ 				    (snap_hcs & HCS_UTRLRDY) ? 1u : 0u, utrd->dw2 & 0xff);
++				/* patch 0371 (X3D): descriptor dump, reads only, after dma_sync and the X3 line
++				 * above: raw UTRD words plus the UTRLBA/UTRLBAU base the host is actually
++				 * using. Discriminates descriptor fetch (see patch header). */
++				printf("SWEET UFS X3D: utrdw0=0x%x utrdw1=0x%x utrdw2=0x%x utrdw3=0x%x utrlba=0x%x utrlbau=0x%x\n",
++				    utrd->dw0, utrd->dw1, utrd->dw2, utrd->dw3,
++				    ufs_rd(REG_UTRLBA), ufs_rd(REG_UTRLBAU));
+ 			}
+ 			/* gs101 has an inverted UTRLCLR (write the slot mask); standard hosts want ~mask */
+ 			ufs_wr(REG_UTRLCLR, su.gs101 ? slot_bit : ~slot_bit);
