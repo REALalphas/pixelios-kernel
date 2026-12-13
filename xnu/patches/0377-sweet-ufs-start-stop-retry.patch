@@ -1,0 +1,155 @@
+sweet-ufs-start-stop-retry (experiment, norailsx3i follow-up): in
+sweet_ufs_init() (bsd/dev/sweet_ufs.c), after the TEST UNIT READY
+loop succeeds (error == 0), after the 0376 pre-GPT REQUEST SENSE
+and before ufs_find_partition(), ring exactly one START STOP UNIT
+(CDB 0x1B) through ufs_scsi(); and in ufs_read_blocks_retry()
+(0376) widen the GPT read retry from 2 attempts total to up to 5
+attempts total, fetching REQUEST SENSE and pausing 250 ms between
+attempts. The TUR loop, the 0374 NOP OUT, the 0375 sense helper
+and the GPT success path are untouched. The START STOP UNIT result
+never gates init (as with the NOP OUT): a failure has already
+printed the usual ufs_submit failed line and execution always
+continues to ufs_find_partition() below, whose retry loop shows
+the outcome.
+Why: on hardware (norailsx3i, CI kernel with 0376) NOP OUT rc=0,
+TUR CHECK CONDITION, REQUEST SENSE rc=0 fmt=0x70 key=0x0 asc=0x0
+ascq=0x1f (empty), the next TUR GOOD, the pre-GPT REQUEST SENSE
+again empty, then GPT READ(10) CHECK CONDITION again, the same
+empty sense, GPT READ retry lba 0x1 rc=5 and panic IOFindBSDRoot:
+SWEET UFS root ufsroot0 unavailable: 5. The LUN is correct (stock
+Android: userdata on LUN0, sda27), so the failure is at the READ
+level: the device fetched and completed commands but refused the
+read with an empty sense -- as if the logical unit were parked
+(standby/sleep) rather than active. One START STOP UNIT with the
+START bit set is the SCSI spin-up verb for exactly that state,
+and the widened sense+pause retry gives a transitioning device
+repeated chances to accept the read instead of failing it on the
+first retry. START STOP UNIT CDB, verbatim:
+{ 0x1B, 0, 0, 0, 0x01, 0 } -- byte 1 = 0: the LUN travels in UPIU
+cmd[2] = su.lun (ufs_submit sets it from su.lun for every COMMAND,
+verified in the final form after 0376), so no LUN bits ride in the
+CDB, and IMM (byte 1 bit 0) = 0 waits for completion before GPT;
+byte 4 bit 0 = START (byte 4 = 0x01), bits 7:4 POWER CONDITION =
+0 (default); no data transfer. Precedent search, stated plainly:
+there is NO CDB 0x1B code precedent in xnu/patches/ or shim/*.c
+(grep 0x1B/START STOP over both trees finds only unrelated
+constants); the tree documents the device-level variant in
+soc/google/gs101/docs/07-gs101-ufs-bringup.md step 23 (Linux
+ufshcd.c ufshcd_execute_start_stop: CDB { START_STOP, 0, 0, 0,
+pwr_mode << 4, 0 } to the UFS device well-known LUN 0xD0, ACTIVE =
+0x10, for waking the device from the ABL PowerDown of
+docs/08-abl-ufs-shutdown.md) -- that WLUN form needs a LUN
+override ufs_scsi() does not have and targets device power state,
+which the shim cold-init hardware reset already restored; this
+patch instead submits the LU-level START verb to su.lun (0) through
+the unchanged ufs_scsi() path, assembled by analogy with the
+driver's own SYNCHRONIZE CACHE(10) CDB { 0x35 } submitted the same
+way. If the hardware shows START STOP UNIT rc=0 with GPT still
+CHECK CONDITION, the LU START verb was accepted but ineffective
+on this device and the WLUN 0xD0 / POWER CONDITION form is the
+next discriminator -- this patch does not claim it.
+One new print, verbatim: SWEET UFS: START STOP UNIT rc=%d (printed
+only on a successful START STOP UNIT; a failed one is already
+reported by the existing ufs_submit failed line naming opcode
+0x1b, and neither outcome gates GPT). The retry widening reuses
+the 0376 print verbatim: SWEET UFS: GPT READ retry lba 0x%llx
+rc=%d (now once per retry attempt, up to 4 lines per read; a
+successful retry prints rc=0 and init proceeds exactly as before).
+Pause, verbatim constant: delay(250 * 1000) between attempts
+(delay() takes microseconds; 4 pauses between 5 attempts = 1 s
+total per read, inside the 5 s budget); REQUEST SENSE (0375
+helper, unchanged print) runs before the pause, between every
+failed attempt and the next read. A successful first read is
+untouched (no sense, no pause, no print). Honest caveat carried
+from 0376, now x4: the retry fires on any ufs_read_blocks error,
+including a pathological EINVAL from a corrupt GPT header
+(entry_lba > UINT32_MAX), costing sense+pause cycles before
+returning the same error.
+Expected discriminator outcomes on the next boot: (a) SWEET UFS:
+START STOP UNIT rc=0, then no surviving command 0x28 failed and a
+partition found -- the parked-LU hypothesis held, fixed; (b)
+START STOP UNIT rc=0, then a GPT READ retry line with rc=0 after
+one 0x28 failed -- spin-up plus the widened retry recovered the
+read, init proceeds; (c) START STOP UNIT rc=0 but GPT READ CHECK
+CONDITION survives all 5 attempts (retry lines rc=5) -- LU START
+accepted yet ineffective, read key/asc/ascq and the failing LBA
+off the REQUEST SENSE / retry lines, WLUN variant next; (d) a
+command 0x1b failed line instead of the START STOP UNIT line --
+the START verb itself refused (status in that line), GPT still
+attempted below; (e) neither a START STOP UNIT line nor a 0x1b
+failed line after the pre-GPT REQUEST SENSE -- patch not in the
+kernel, run does not count. Only a successful find partition
+(no surviving 0x28 failure, init proceeds) counts as fixed.
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 7b764a0..f003a38 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -824,11 +824,15 @@ ufs_read_blocks(uint64_t lba, uint32_t count)
+ }
+ 
+ /*
+- * patch 0376: GPT READ(10) with one sense+retry. On a failed read,
+- * fetch REQUEST SENSE once (consuming a unit attention that may
+- * have leaked past the GOOD TUR, as on norailsx3h) and repeat the
+- * read once; a successful first read is untouched (no sense, no
+- * print). The retry outcome is printed once, verbatim:
++ * patch 0376: GPT READ(10) with one sense+retry. patch 0377: widen
++ * to up to 5 attempts total (1 first read + up to 4 retries). On a
++ * failed read, fetch REQUEST SENSE (consuming a unit attention that
++ * may have leaked past the GOOD TUR, as on norailsx3h/x3i), pause
++ * 250 ms -- delay() takes microseconds, so delay(250 * 1000); the
++ * 4 pauses between 5 attempts total 1 s per read, within the 5 s
++ * budget -- and repeat the read; a successful first read is
++ * untouched (no sense, no pause, no print). Each retry outcome is
++ * printed once, verbatim:
+  * SWEET UFS: GPT READ retry lba 0x%llx rc=%d
+  */
+ static int
+@@ -836,12 +840,12 @@ ufs_read_blocks_retry(uint64_t lba, uint32_t count)
+ {
+ 	int error = ufs_read_blocks(lba, count);
+ 
+-	if (!error) {
+-		return 0;
++	for (int attempt = 1; attempt < 5 && error; attempt++) {
++		(void)ufs_request_sense();
++		delay(250 * 1000);
++		error = ufs_read_blocks(lba, count);
++		printf("SWEET UFS: GPT READ retry lba 0x%llx rc=%d\n", lba, error);
+ 	}
+-	(void)ufs_request_sense();
+-	error = ufs_read_blocks(lba, count);
+-	printf("SWEET UFS: GPT READ retry lba 0x%llx rc=%d\n", lba, error);
+ 	return error;
+ }
+ 
+@@ -1394,6 +1398,28 @@ sweet_ufs_init(void)
+ 		 * first GPT READ(10) (norailsx3h: that read came back
+ 		 * CHECK CONDITION again). */
+ 		(void)ufs_request_sense();
++		/* patch 0377: one START STOP UNIT (CDB 0x1B) to spin the
++		 * LU up before the first GPT READ(10): byte 1 = 0 (the
++		 * LUN travels in UPIU cmd[2] = su.lun, set through
++		 * ufs_scsi() exactly like every other driver command;
++		 * IMM = 0 waits for completion), byte 4 bit 0 = START
++		 * (byte 4 = 0x01; bits 7:4 POWER CONDITION = 0/default),
++		 * no data. Hardware (norailsx3i): NOP OUT rc=0, TUR
++		 * CHECK CONDITION, sense empty, GPT READ(10) CHECK
++		 * CONDITION again, empty sense, retry rc=5 -- the LU
++		 * fetched commands but refused the read, as if parked.
++		 * Like the NOP OUT, the result never gates init: a
++		 * failure has already printed the usual ufs_submit
++		 * failed line and execution always continues to GPT
++		 * discovery below, whose retry loop shows the outcome.
++		 * On success print, verbatim:
++		 * SWEET UFS: START STOP UNIT rc=%d */
++		static const uint8_t ssu[6] = { 0x1B, 0, 0, 0, 0x01, 0 };
++		int ssu_rc = ufs_scsi(ssu, sizeof(ssu), 0, false);
++
++		if (!ssu_rc) {
++			printf("SWEET UFS: START STOP UNIT rc=%d\n", ssu_rc);
++		}
+ 		error = ufs_find_partition(want);
+ 	}
+ 	lck_mtx_unlock(&sweet_ufs_lock);
