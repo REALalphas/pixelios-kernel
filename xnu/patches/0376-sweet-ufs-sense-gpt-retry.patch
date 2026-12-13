@@ -1,0 +1,110 @@
+sweet-ufs-sense-gpt-retry (experiment, norailsx3h follow-up): in
+sweet_ufs_init() (bsd/dev/sweet_ufs.c), after the TEST UNIT READY
+loop succeeds (error == 0) and before ufs_find_partition(), fetch
+one REQUEST SENSE through the 0375 helper, consuming any unit
+attention still pending after the GOOD TUR; and in
+ufs_find_partition() route BOTH GPT READ(10) operations (the LBA 1
+header and the entries list) through a new ufs_read_blocks_retry()
+wrapper that, on a failed read, fetches REQUEST SENSE once and
+repeats the read once -- a successful retry continues exactly as
+before, a second failure returns the read error as before. The
+error-free success path is unchanged (no extra sense, no extra
+print); the TUR loop, the 0374 NOP OUT and the 0375 sense helper
+are untouched, and the pre-GPT sense reuses the 0375 print.
+Why: on hardware (norailsx3h, local kernel with 0375) NOP OUT
+rc=0, TUR CHECK CONDITION, one REQUEST SENSE rc=0 fmt=0x70 key=0x0
+asc=0x0 ascq=0x1f, the next TUR GOOD, then the GPT READ(10) CHECK
+CONDITION again (command 0x28 failed) and panic IOFindBSDRoot:
+SWEET UFS root ufsroot0 unavailable: 5. The LUN is correct (stock
+Android: userdata on LUN0, sda27), so the failure is at the READ
+level, not discovery addressing: whatever condition the TUR-level
+sense reported, the first real read still came back CHECK
+CONDITION. Fetching a sense immediately before the GPT reads
+consumes a pending attention at the read level instead of letting
+it fail the read, and if a read still fails, one sense+retry
+recovers a one-shot leak while naming the failing LBA. ufs_submit
+records the last COMMAND status in su.status (0375) but this patch
+does not gate on it: any failed GPT read gets the one sense+retry.
+One new print, verbatim: SWEET UFS: GPT READ retry lba 0x%llx
+rc=%d (rc is the retry read's errno, printed only when a first
+read failed and the retry ran; the LBA is 0x1 for the GPT header
+or entry_lba for the entries -- the pre-0376 failure print named
+only opcode 0x28, so retry lines distinguish which of the two
+reads failed; a failed retry is preceded by the usual ufs_submit
+command 0x28 failed line and a REQUEST SENSE line).
+Expected discriminator outcomes on the next boot: (a) pre-GPT
+REQUEST SENSE rc=0, then no command 0x28 failed and no retry line,
+partition found -- the pending attention was consumed before GPT;
+(b) a command 0x28 failed, REQUEST SENSE, then SWEET UFS: GPT READ
+retry lba ... rc=0 -- the leak hit the read but one sense+retry
+recovered it, init proceeds; (c) retry rc=5 after a second 0x28
+failed -- the read-level CHECK CONDITION is not consumable by a
+sense fetch, read key/asc/ascq off the REQUEST SENSE lines; (d) no
+REQUEST SENSE line after the GOOD TUR, or no retry line after a
+0x28 failure -- patch not in the kernel, run does not count.
+Only a successful find partition (no surviving 0x28 failure, init
+proceeds) counts as fixed.
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 6de7302..7b764a0 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -823,6 +823,28 @@ ufs_read_blocks(uint64_t lba, uint32_t count)
+ 	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK, false);
+ }
+ 
++/*
++ * patch 0376: GPT READ(10) with one sense+retry. On a failed read,
++ * fetch REQUEST SENSE once (consuming a unit attention that may
++ * have leaked past the GOOD TUR, as on norailsx3h) and repeat the
++ * read once; a successful first read is untouched (no sense, no
++ * print). The retry outcome is printed once, verbatim:
++ * SWEET UFS: GPT READ retry lba 0x%llx rc=%d
++ */
++static int
++ufs_read_blocks_retry(uint64_t lba, uint32_t count)
++{
++	int error = ufs_read_blocks(lba, count);
++
++	if (!error) {
++		return 0;
++	}
++	(void)ufs_request_sense();
++	error = ufs_read_blocks(lba, count);
++	printf("SWEET UFS: GPT READ retry lba 0x%llx rc=%d\n", lba, error);
++	return error;
++}
++
+ /*
+  * WRITE(10) of count device blocks from the bounce buffer to lba. The range
+  * must lie inside the partition: this is the only place data goes out.
+@@ -855,7 +877,7 @@ static int
+ ufs_find_partition(const char *want)
+ {
+ 	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
+-	int error = ufs_read_blocks(1, 1);
++	int error = ufs_read_blocks_retry(1, 1);
+ 	if (error) {
+ 		return error;
+ 	}
+@@ -872,7 +894,7 @@ ufs_find_partition(const char *want)
+ 		printf("SWEET UFS: unsupported GPT entries %u x %u\n", nent, esz);
+ 		return ENXIO;
+ 	}
+-	error = ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK);
++	error = ufs_read_blocks_retry(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK);
+ 	if (error) {
+ 		return error;
+ 	}
+@@ -1367,6 +1389,11 @@ sweet_ufs_init(void)
+ 		}
+ 	}
+ 	if (!error) {
++		/* patch 0376: consume any unit attention still pending
++		 * after the GOOD TUR with one REQUEST SENSE before the
++		 * first GPT READ(10) (norailsx3h: that read came back
++		 * CHECK CONDITION again). */
++		(void)ufs_request_sense();
+ 		error = ufs_find_partition(want);
+ 	}
+ 	lck_mtx_unlock(&sweet_ufs_lock);
