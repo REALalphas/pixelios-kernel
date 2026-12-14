@@ -1,0 +1,202 @@
+sweet-ufs-power-retry-inquiry (experiment, norailsx3k follow-up): in
+sweet_ufs.c, three additive hunks. (1) In the ufs_submit judge
+branch, after the failed print and before the 0378 X3R block, print
+the RESPONSE head resp[30..37] as SWEET UFS X3R p: (8 bytes,
+unsigned casts). (2) After the pre-GPT REQUEST SENSE and before
+READ CAPACITY, retry POWER CONDITION ON at WLUN 0xD0 up to 2
+attempts (SWEET UFS: POWER WLUN retry %d rc=%d, unconditional per
+attempt, breaks at rc=0). (3) After READ CAPACITY and before the
+LU START STOP, probe INQUIRY (0x12, 36 data-in) on LUN 0 (SWEET
+UFS: INQUIRY rc=%d always; at rc=0 also SWEET UFS: INQ t=0x%x
+v0=%02x ... with byte 0 and bytes 8..15 as explicit arguments).
+No old literal (0374-0378) is changed; the diff is purely
+additive (+74/-0). Nothing gates init: all results print and
+execution always continues (CAPACITY, LU START STOP, GPT
+discovery), whose outcome lines show the result.
+Decoding that motivates hunk 1 (norailsx3k boot, X3R bytes): the
+RESPONSE sense record starts at resp[34] (shift S=34), NOT at
+resp[38] as docs/07 B.3 states -- B.3 is wrong by 4 bytes on this
+Samsung firmware. At S=34 the fixed-format landmarks land
+exactly: resp[36] = sense key (0x06 class A / 0x02 class B),
+resp[41] = additional length 0x0a (18-8, as in the canned REQUEST
+SENSE record), resp[46] = ASC (0x29 class A / 0x00 class B),
+resp[47] = ASCQ 0x00; every service byte between them is zero.
+Class A (POWER@WLUN, first TUR) is therefore UNIT ATTENTION
+key=6 ASC/ASCQ 0x29/0x00 ("power on, reset, or bus device reset
+occurred"); class B (CAPACITY, LU START STOP, READ(10)) is NOT
+READY key=2 ASC/ASCQ 0x00/0x00. The 0378 "slen=0x600/0x200" was
+the key byte misread as a BE16 length at the B.3 offset. This
+patch tests the predictions resp[32..33] = 0x0012 (the real sense
+length, BE16) and resp[34] = 0x70 (fixed format), resp[35] =
+0x00: resp[30..35] were never printed by 0378, so S=34 rests on
+three observed landmarks (key/addlen/ASC) plus two predicted
+bytes -- hunk 1 makes the prediction observable in one boot.
+Why hunks 2-3, stated plainly. The unit attention is consumed by
+delivery of the sense in the RESPONSE of the refused command, not
+by a REQUEST SENSE fetch: on norailsx3k TUR#1 drew class A, the
+intervening REQUEST SENSE answered with the canned empty record
+(key 0, ASCQ 0x1f), and TUR#2 was GOOD -- the UA was already gone.
+Every REQUEST SENSE fetch in this driver (0375-0378) is therefore
+a placebo on this device: it consumes nothing and changes
+nothing, and the data-in bytes it returns are a canned template.
+What sits under the UA is NOT READY (key 2, ASC/ASCQ 00/00), a
+persistent state, not an event: it survives sense fetches,
+250 ms retry pauses, the LU START STOP and CAPACITY itself.
+Blind retry of CAPACITY is already refuted twice over: the shim
+ran CAP x3 on LUN 0..3 (12 CHECK CONDITION) on this very unit
+(oriole probe logs 2026-12-12; the shim's rc=4 is the same
+refusal as this driver's EIO judge), and the GPT READ(10) retry
+drew class B five times. The shim on oriole has NEVER brought
+CAPACITY to GOOD (its only GPT successes are on bluejay) -- there
+is no shim precedent that CAPACITY recovers by repetition on
+this hardware, and its CAP retry there was aimed at the unit
+attention this device clears by RESPONSE delivery.
+Hunk 2 verbatim: CDB { 0x1B, 0, 0, 0, 0x10, 0 } and the 0378
+su.lun->0xD0->restore idiom, up to 2 attempts after the GOOD TUR
+(precedent: Linux ufshcd_execute_start_stop allows 2 attempts to
+WLUN 0xD0, docs/07 step 23). A verb answered with UNIT ATTENTION
+is not executed -- the device returns the UA instead -- so the
+0378 POWER CONDITION ON may never have run at all; a retry is
+the first POWER that can actually execute, and if one is GOOD
+the unchanged CAPACITY probe below is the real "device woke up"
+test. Print, unconditional per attempt, verbatim: SWEET UFS:
+POWER WLUN retry %d rc=%d. Block wrapped in if (su.gs101) in
+code, like the 0378 POWER block; the old literal SWEET UFS:
+POWER CONDITION WLUN rc=%d is untouched.
+Hunk 3 verbatim: CDB { 0x12, 0, 0, 0, 36, 0 }, 36 data-in bytes
+through the unchanged ufs_scsi() path on LUN 0 -- the one cheap
+verb neither this driver nor the shim has ever sent (the shim
+allowlist forbids 0x12). Prints: SWEET UFS: INQUIRY rc=%d
+(always), and at rc=0 SWEET UFS: INQ t=0x%x v0=%02x ... (byte 0 =
+peripheral qualifier / device type, then bytes 8..15 vendor, all
+explicit hex arguments; t=0x00 = direct-access block device per
+the device). It answers the TUR paradox (TUR and REQUEST SENSE
+GOOD while CAPACITY/READ(10)/START STOP draw NOT READY): does
+LU0 exist as a disk at all, per the device?
+Expected discriminator outcomes on the next boot: (a) POWER
+WLUN retry ... rc=0, then READ CAPACITY rc=0 blk=0x1000, GPT
+found -- the first POWER was eaten by the unit attention; the
+retry loop stays in the tree as the fix (the Linux allowed=2
+pattern); (b) POWER WLUN retry rc=0 but READ CAPACITY still
+CHECK CONDITION class B (X3R key=2 at resp[36]) -- the POWER
+verb executes yet LU-level NOT READY persists: the state is not
+device power; next step is QUERY / the REPORT LUNS fallback,
+and the INQUIRY line of the same boot already says whether LU0
+exists; (c) POWER retry draws class A again (key 6 / ASC 0x29)
+-- the unit attention on WLUN regenerates after delivery or is
+not cleared by RESPONSE delivery; the power-verb branch is dead,
+only QUERY state reading remains; (d) POWER retry draws class B
+(key 2) -- NOT READY has risen to the device WLUN itself; the
+power verbs are exhausted, QUERY is mandatory; (e) INQUIRY GOOD
+with t=0x00 while CAPACITY stays refused -- LU0 exists and NOT
+READY is selective to CAPACITY/READ(10)/START STOP (the TUR-GOOD
+paradox is then partly a firmware stub); INQUIRY CHECK class B
+-- LU0 is wholly NOT READY except TUR/REQUEST SENSE: look at
+REPORT LUNS / QUERY next. Separately: if X3R p: shows
+resp[34] != 0x70 the S=34 decoding above is falsified -- the
+RESPONSE field is a repeating Samsung template, and the
+verb/status pairs plus the shim logs remain the working truth
+channels.
+Guard: no X3R p: line, no POWER WLUN retry line, or no INQUIRY
+line -- this patch is not in the kernel and the run does not
+count. Only a successful find partition (GPT found, no surviving
+0x28 failure) counts as fixed.
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 5ccbb37..2a55f49 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -750,6 +750,20 @@ ufs_submit(bool nop_out, const uint8_t *cdb, unsigned cdb_len, uint32_t len, boo
+ 	    (!nop_out && (ucd->resp[6] || ucd->resp[7]))) {
+ 		printf("SWEET UFS: command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
+ 		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
++		/* patch 0379: RESPONSE head resp[30..37] (8 bytes) before the
++		 * X3R block below: closes the S=34 decoding of the norailsx3k
++		 * boot (the sense record starts at resp[34]: resp[36] = key,
++		 * resp[41] = additional length 0x0a, resp[46] = ASC -- see the
++		 * patch header). Prediction at S=34: resp[32..33] = 0x0012
++		 * (sense length 18), resp[34] = 0x70 (fixed format),
++		 * resp[35] = 0x00. Unconditional in the judge branch, like the
++		 * failed print above; the X3R block below stays !nop_out as in
++		 * 0378. */
++		printf("SWEET UFS X3R p: %02x %02x %02x %02x %02x %02x %02x %02x\n",
++		    (unsigned)ucd->resp[30], (unsigned)ucd->resp[31],
++		    (unsigned)ucd->resp[32], (unsigned)ucd->resp[33],
++		    (unsigned)ucd->resp[34], (unsigned)ucd->resp[35],
++		    (unsigned)ucd->resp[36], (unsigned)ucd->resp[37]);
+ 		/* patch 0378: RESPONSE forensics for a refused COMMAND: the
+ 		 * sense the device returns sits in resp[38..55] (sense length
+ 		 * BE16 at resp[36..37], residual BE32 at resp[12..15]; docs/07
+@@ -1472,6 +1486,38 @@ sweet_ufs_init(void)
+ 		 * first GPT READ(10) (norailsx3h: that read came back
+ 		 * CHECK CONDITION again). */
+ 		(void)ufs_request_sense();
++		/* patch 0379: POWER CONDITION ON at WLUN 0xD0 again, up to
++		 * 2 attempts (CDB { 0x1B, 0, 0, 0, 0x10, 0 }, the 0378 verb
++		 * and su.lun swap idiom), print unconditional per attempt,
++		 * verbatim: SWEET UFS: POWER WLUN retry %d rc=%d; the loop
++		 * breaks at rc=0. Rationale: on norailsx3k the first POWER
++		 * @WLUN returned class A (unit attention: key 6 / ASC 0x29
++		 * at the decoded S=34 positions) -- a verb answered with a
++		 * unit attention is not executed, so POWER ON may never
++		 * have run at all; Linux ufshcd_execute_start_stop
++		 * likewise allows 2 attempts (docs/07 step 23). The unit
++		 * attention itself is consumed by the RESPONSE delivery of
++		 * the refused command, so a retry is the first POWER that
++		 * can actually execute; if one is GOOD, the CAP probe below
++		 * (unchanged) is the real "device woke up" test. Wrapped
++		 * in if (su.gs101) like the 0378 POWER block; never gates
++		 * init (prints and continues). The old literal
++		 * SWEET UFS: POWER CONDITION WLUN rc=%d is untouched. */
++		if (su.gs101) {
++			static const uint8_t pwr2[6] = { 0x1B, 0, 0, 0, 0x10, 0 };
++
++			for (int attempt = 1; attempt <= 2; attempt++) {
++				uint8_t saved_lun = su.lun;
++				int pwr_rc;
++
++				su.lun = 0xD0;
++				pwr_rc = ufs_scsi(pwr2, sizeof(pwr2), 0, false);
++				su.lun = saved_lun;
++				printf("SWEET UFS: POWER WLUN retry %d rc=%d\n", attempt, pwr_rc);
++				if (pwr_rc == 0)
++					break;
++			}
++		}
+ 		/* patch 0378: READ CAPACITY(10) probe on LUN 0 (CDB 0x25,
+ 		 * 8 data-in bytes, the shim's TUR-then-CAP position) -- the
+ 		 * only new data-in verb between TUR and GPT, separating
+@@ -1500,6 +1546,34 @@ sweet_ufs_init(void)
+ 				printf("SWEET UFS: READ CAPACITY rc=%d\n", cap_rc);
+ 			}
+ 		}
++		/* patch 0379: INQUIRY (0x12) on LUN 0, 36 data-in bytes,
++		 * through the unchanged ufs_scsi() path -- the one cheap
++		 * verb neither this driver nor the shim ever sent (the
++		 * shim allowlist forbids 0x12). It separates "LU0 does
++		 * not exist as a disk" from "LU0 exists but CAPACITY /
++		 * READ(10) / START STOP draw NOT READY while TUR and
++		 * REQUEST SENSE answer GOOD" (the norailsx3k paradox).
++		 * rc prints always, verbatim: SWEET UFS: INQUIRY rc=%d;
++		 * at rc==0 a second line prints byte 0 (peripheral
++		 * qualifier / device type) and bytes 8..15 (vendor) as
++		 * explicit hex arguments: SWEET UFS: INQ t=0x%x v0=%02x
++		 * ... (GOOD with t=0x00 = direct-access block device per
++		 * the device). Never gates init. */
++		{
++			static const uint8_t inq[6] = { 0x12, 0, 0, 0, 36, 0 };
++			const uint8_t *inqb = (const uint8_t *)(su.dma + DMA_BOUNCE);
++			int inq_rc = ufs_scsi(inq, sizeof(inq), 36, false);
++
++			printf("SWEET UFS: INQUIRY rc=%d\n", inq_rc);
++			if (inq_rc == 0) {
++				printf("SWEET UFS: INQ t=0x%x v0=%02x %02x %02x %02x %02x %02x %02x %02x\n",
++				    (unsigned)inqb[0],
++				    (unsigned)inqb[8], (unsigned)inqb[9],
++				    (unsigned)inqb[10], (unsigned)inqb[11],
++				    (unsigned)inqb[12], (unsigned)inqb[13],
++				    (unsigned)inqb[14], (unsigned)inqb[15]);
++			}
++		}
+ 		/* patch 0377: one START STOP UNIT (CDB 0x1B) to spin the
+ 		 * LU up before the first GPT READ(10): byte 1 = 0 (the
+ 		 * LUN travels in UPIU cmd[2] = su.lun, set through
