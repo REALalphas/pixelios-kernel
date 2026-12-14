@@ -1,0 +1,290 @@
+sweet-ufs-power-cap-x3r (experiment, norailsx3j follow-up): in
+sweet_ufs_init() (bsd/dev/sweet_ufs.c), before the first TEST UNIT
+READY, ring one POWER CONDITION ON (START STOP UNIT, CDB 0x1B,
+byte 4 = 0x10) at the UFS device well-known LUN 0xD0 by swapping
+su.lun to 0xD0 around the submit; after the GOOD TUR and the 0376
+pre-GPT REQUEST SENSE, probe READ CAPACITY(10) (0x25); in
+ufs_request_sense() dump all 18 sense bytes (SENSE0/SENSE1); in
+the ufs_submit judge branch dump the refused COMMAND's RESPONSE
+sense field (X3R: residual, sense length, sense bytes, lun); and
+add the attempt counter to the GPT READ retry line (try %d). The
+TUR loop, the 0374/0376/0377 prints and verbs and the GPT success
+path are untouched, except the one deliberate literal change in
+hunk 5. Nothing here gates init: POWER and READ CAPACITY results
+print and execution always continues (TUR loop, LU START STOP,
+GPT discovery), whose outcome lines show the result.
+Why: on hardware (norailsx3j, CI kernel with 0377) NOP OUT rc=0,
+TUR CHECK CONDITION, REQUEST SENSE rc=0 fmt=0x70 key=0x0 asc=0x0
+ascq=0x1f (empty by key/asc, non-canonical at byte 13), the next
+TUR GOOD, the pre-GPT REQUEST SENSE empty again, the LU-level
+START STOP UNIT (0377) CHECK CONDITION, then GPT READ(10) CHECK
+CONDITION through the FULL retry cycle -- 5 failed reads, 4 retry
+lines, 4 senses, then panic unavailable: 5 (recounted per crop
+overlap; there is no lost iteration and no code/log divergence).
+Two blind spots remain: (1) the RESPONSE sense of every refused
+CHECK command sits in resp[38..55], which this driver never
+printed (it reads only resp[0]/[6]/[7]); (2) no device-level
+power verb and no second data-in verb were ever tried in the
+driver, so "device never powered on", "all data-in dead" and
+"only READ(10) dead" are still indistinguishable. This patch is
+the discriminator for all three, in one boot.
+Hunk 1, POWER CONDITION, verbatim CDB:
+{ 0x1B, 0, 0, 0, 0x10, 0 } -- opcode 0x1B (0xD0 is the LUN byte
+in UPIU cmd[2], not an opcode), byte 4 bits 7:4 POWER CONDITION
+= 1 (ACTIVE, 1<<4 = 0x10), START bit 0 clear (this is not 0x11);
+byte 1 = 0 (the LUN travels in cmd[2] = su.lun; IMM=0 waits for
+completion); no data. su.lun is saved, set to 0xD0, submitted and
+restored unconditionally (submit always returns; the init lock
+is held throughout, so no concurrent submitter can observe the
+swap). The block is wrapped in an explicit if (su.gs101) in code,
+like the NOP OUT above it. Print, unconditional, verbatim:
+SWEET UFS: POWER CONDITION WLUN rc=%d (unconditional on purpose:
+a refused WLUN verb must not be confusable with the later LU
+0x1b failed line). Precedent search, stated plainly: there is NO
+shim precedent for this verb -- the shim allowlists only
+0x00/0x25/0x28 + NOP OUT and refuses 0x1B before the doorbell
+(shim/ufs.c). The precedents are documentation only:
+soc/google/gs101/docs/07-gs101-ufs-bringup.md step 23 (Linux
+ufshcd_execute_start_stop to WLUN 0xD0, pwr_mode<<4, ACTIVE=0x10)
+and docs/08-abl-ufs-shutdown.md (ABL sends 0x1B to 0xD0 with
+power condition 3 = POWER DOWN). One attempt at the driver's
+own 5 s timeout (not the Linux 10 s).
+Hunk 2, READ CAPACITY(10) probe, verbatim CDB:
+{ 0x25 } zero-filled to 10 bytes, 8 data-in bytes through the
+unchanged ufs_scsi() path on su.lun (0), at the shim's
+TUR-then-CAP position (after pre-GPT sense, before the LU START
+STOP). Prints, verbatim: on success
+SWEET UFS: READ CAPACITY rc=%d last=0x%x blk=0x%x (last/blk BE32
+from the bounce buffer, unsigned-cast shifts as in the sense
+print); on failure SWEET UFS: READ CAPACITY rc=%d with NO values
+-- the bounce is not zeroed before this probe, so failure bytes
+would be stale; the shim likewise prints values only at rc=0.
+Correspondence note: the shim's rc=4 is a nonzero SCSI status
+(CHECK CONDITION); the driver analog is EIO (5) from the judge.
+This patch does not retry CAP either way. blk=0x1000 is an
+EXPECTATION derived from BLOCK=4096 in the shim and UFS_BLOCK=
+4096 in this driver (the shim's GPT-at-BLOCK-offset logic only
+works at 4096); it is not a value any source tree hardcodes from
+captured hardware. rc=0 with blk != 0x1000 is therefore a
+FINDING (the 4096 assumption of the whole stack is wrong), not
+a patch failure -- read the printed blk.
+Hunk 3, sense forensics: after the unchanged 0375 REQUEST SENSE
+print, two lines dump all 18 bytes as explicit arguments (no
+ellipsis):
+SWEET UFS: SENSE0 st=0x%x %02x ... (st = (unsigned)su.status of
+the sense command itself, meaningful at rc=0; it stays 0 on a
+sense timeout because the timeout paths never reach the status
+record) and SWEET UFS: SENSE1 %02x ... Expected canned shape on
+the 0376/0377 evidence (0x1f is sense[13], the 5th SENSE1 token):
+SWEET UFS: SENSE0 st=0x0 70 00 00 00 00 00 00 0a 00
+SWEET UFS: SENSE1 00 00 00 00 1f 00 00 00 00
+Hunk 4, RESPONSE forensics: in the ufs_submit judge branch,
+after the unchanged failed print and before return EIO, for
+COMMAND only (!nop_out): SWEET UFS X3R: lun=0x%x res=0x%x
+slen=0x%x (lun = (unsigned)su.lun -- inside submit this is still
+exactly this command's LUN, 0xD0 for the POWER verb, since the
+restore runs only after submit returns; res = BE32 resp[12..15],
+slen = BE16 resp[36..37]), then SWEET UFS X3R s0: / s1: lines
+with resp[38..46] / resp[47..55], all explicit arguments.
+Offsets per docs/07 B.3 (struct utp_cmd_rsp). Scope, plainly:
+judge-branch CHECK refusals only. Timeout refusals return
+earlier (the two timed-out paths) and get NO X3R lines; a boot
+that times out instead of CHECKing will show timed-out lines
+and no X3R, which is itself informative.
+Hunk 5, retry counter: the line becomes, verbatim,
+SWEET UFS: GPT READ retry lba 0x%llx try %d rc=%d (attempt from
+the existing loop counter). This is a DELIBERATE EXCEPTION to
+the "never change an old literal" rule that 0374-0377 kept;
+it is marked as such here and in the code comment so the next
+patch does not inherit confusion about the canonical literal.
+Justification: frame-crop robustness of the count (a cropped
+screen edge or overlapping crop like the 0377 recount cannot
+shift the numbering), NOT a lost iteration -- the 0377 hardware
+log was recounted as a complete 1+4 cycle (5 failed READ(10),
+4 retry lines, 4 senses), exactly what the code prints.
+Invariant, scoped: inside ufs_read_blocks_retry a successful
+first read is still untouched (no sense, no pause, no print).
+Boot-wide additions (unconditional POWER line, READ CAPACITY
+line, SENSE0/SENSE1 on every sense including the pre-GPT one)
+are the intended discriminator and are not covered by that
+invariant; criterion (zh) below relies on them.
+Expected discriminator outcomes on the next boot: (a) POWER
+CONDITION WLUN rc=0, TUR GOOD on the first attempt (no command
+0x00 failed), GPT found -- the device was in a device-power
+state and the WLUN verb cures it; (b) POWER rc=0 (or CHECK),
+TUR CHECK-then-GOOD as before, READ CAPACITY rc=0 blk=0x1000,
+READ(10) still CHECK CONDITION on all attempts with retry lines
+try 1..4 -- data-in path healthy, refusal specific to READ(10);
+the X3R sense fields of the refused commands are the primary
+evidence (most likely outcome). Sub-case of (b): rc=0 with
+blk != 0x1000 -- a finding against the 4096 assumption, not a
+failure of this patch; (c) two command 0x1b failed lines (WLUN
+before TUR, LU after the pre-GPT sense) -- the device refuses
+both START STOP forms; the power-manipulation branch is
+exhausted, next is RESPONSE-sense + takeover diff; (d) READ
+CAPACITY CHECK CONDITION with TUR GOOD -- every data-in verb
+after TUR is refused; a nexus/LU-state problem, not READ(10);
+(e) SENSE0/SENSE1 or X3R show fmt 0x72 or key != 0 (e.g. 6 =
+unit attention, 2 = not ready) -- reinterpret boots 0375-0377:
+the fixed-offset prints read the wrong positions and the
+"empty sense" reading is withdrawn; (f) retry lines run to
+try 4 -- always expected at a x5 CHECK outcome (try 1..4); any
+shorter visible count means lines were lost on console/frame,
+not in code; (g) neither a POWER CONDITION line nor a READ
+CAPACITY line -- patch not in the kernel, run does not count.
+Only a successful find partition (no surviving 0x28 failure,
+init proceeds) counts as fixed.
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index f003a38..5ccbb37 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -750,6 +750,33 @@
+ 	    (!nop_out && (ucd->resp[6] || ucd->resp[7]))) {
+ 		printf("SWEET UFS: command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
+ 		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
++		/* patch 0378: RESPONSE forensics for a refused COMMAND: the
++		 * sense the device returns sits in resp[38..55] (sense length
++		 * BE16 at resp[36..37], residual BE32 at resp[12..15]; docs/07
++		 * B.3), which nothing printed before. su.lun still names this
++		 * command here (the WLUN override is restored only after the
++		 * submit returns). Scope, stated plainly: judge-branch CHECK
++		 * refusals only -- the timeout returns above get no X3R. */
++		if (!nop_out) {
++			printf("SWEET UFS X3R: lun=0x%x res=0x%x slen=0x%x\n",
++			    (unsigned)su.lun,
++			    (unsigned)(((unsigned)ucd->resp[12] << 24) |
++			               ((unsigned)ucd->resp[13] << 16) |
++			               ((unsigned)ucd->resp[14] << 8) | (unsigned)ucd->resp[15]),
++			    (unsigned)(((unsigned)ucd->resp[36] << 8) | (unsigned)ucd->resp[37]));
++			printf("SWEET UFS X3R s0: %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++			    (unsigned)ucd->resp[38], (unsigned)ucd->resp[39],
++			    (unsigned)ucd->resp[40], (unsigned)ucd->resp[41],
++			    (unsigned)ucd->resp[42], (unsigned)ucd->resp[43],
++			    (unsigned)ucd->resp[44], (unsigned)ucd->resp[45],
++			    (unsigned)ucd->resp[46]);
++			printf("SWEET UFS X3R s1: %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++			    (unsigned)ucd->resp[47], (unsigned)ucd->resp[48],
++			    (unsigned)ucd->resp[49], (unsigned)ucd->resp[50],
++			    (unsigned)ucd->resp[51], (unsigned)ucd->resp[52],
++			    (unsigned)ucd->resp[53], (unsigned)ucd->resp[54],
++			    (unsigned)ucd->resp[55]);
++		}
+ 		return EIO;
+ 	}
+ 	return 0;
+@@ -805,6 +832,24 @@
+ 	printf("SWEET UFS: REQUEST SENSE rc=%d fmt=0x%x key=0x%x asc=0x%x ascq=0x%x\n",
+ 	    rc, (unsigned)sense[0], (unsigned)(sense[2] & 0xf),
+ 	    (unsigned)sense[12], (unsigned)sense[13]);
++	/* patch 0378: full 18-byte dump (byte 7 additional length and
++	 * the 14..17 tail included) so one boot settles whether the
++	 * canned sense seen on norailsx3j (fmt 0x70, key 0, ascq 0x1f)
++	 * is a coherent fixed record or a device scratch buffer. st is
++	 * su.status of this sense command itself (meaningful at rc=0;
++	 * it stays 0 on a sense timeout). Expected canned shape:
++	 * SENSE0 st=0x0 70 00 00 00 00 00 00 0a 00
++	 * SENSE1 00 00 00 00 1f 00 00 00 00 (0x1f at the 5th token,
++	 * sense[13]). */
++	printf("SWEET UFS: SENSE0 st=0x%x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++	    (unsigned)su.status,
++	    (unsigned)sense[0], (unsigned)sense[1], (unsigned)sense[2],
++	    (unsigned)sense[3], (unsigned)sense[4], (unsigned)sense[5],
++	    (unsigned)sense[6], (unsigned)sense[7], (unsigned)sense[8]);
++	printf("SWEET UFS: SENSE1 %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++	    (unsigned)sense[9], (unsigned)sense[10], (unsigned)sense[11],
++	    (unsigned)sense[12], (unsigned)sense[13], (unsigned)sense[14],
++	    (unsigned)sense[15], (unsigned)sense[16], (unsigned)sense[17]);
+ 	return rc;
+ }
+ 
+@@ -832,8 +877,11 @@
+  * 4 pauses between 5 attempts total 1 s per read, within the 5 s
+  * budget -- and repeat the read; a successful first read is
+  * untouched (no sense, no pause, no print). Each retry outcome is
+- * printed once, verbatim:
+- * SWEET UFS: GPT READ retry lba 0x%llx rc=%d
++ * printed once, verbatim: (patch 0378 adds the attempt counter
++ * try %d -- a deliberate exception to the "never touch a literal"
++ * rule, so the count survives a cropped frame; the norailsx3j log
++ * was recounted as a full 1+4 cycle: 5 failed reads, 4 retries.)
++ * SWEET UFS: GPT READ retry lba 0x%llx try %d rc=%d
+  */
+ static int
+ ufs_read_blocks_retry(uint64_t lba, uint32_t count)
+@@ -844,7 +892,7 @@
+ 		(void)ufs_request_sense();
+ 		delay(250 * 1000);
+ 		error = ufs_read_blocks(lba, count);
+-		printf("SWEET UFS: GPT READ retry lba 0x%llx rc=%d\n", lba, error);
++		printf("SWEET UFS: GPT READ retry lba 0x%llx try %d rc=%d\n", lba, attempt, error);
+ 	}
+ 	return error;
+ }
+@@ -1374,6 +1422,32 @@
+ 
+ 			printf("SWEET UFS: NOP OUT rc=%d\n", nop_rc);
+ 		}
++		/* patch 0378: POWER CONDITION ON at the UFS device
++		 * well-known LUN 0xD0 (START STOP UNIT, byte 4 = 0x10:
++		 * POWER CONDITION = 1 ACTIVE in bits 7:4, START bit 0;
++		 * 0xD0 is the LUN byte, not an opcode) before the first
++		 * TUR. No shim precedent -- the shim allowlist forbids
++		 * opcode 0x1B (only 0x00/0x25/0x28 + NOP OUT reach the
++		 * doorbell); the precedents are docs/07 step 23 (Linux
++		 * ufshcd) and docs/08 (ABL POWER DOWN on the same WLUN).
++		 * su.lun is swapped to 0xD0 and restored unconditionally
++		 * around the submit, under the init lock, so the
++		 * unchanged ufs_scsi() path (UPIU cmd[2] = su.lun)
++		 * addresses the WLUN. Never gates init (as NOP OUT and
++		 * the LU START STOP): the rc prints unconditionally and
++		 * execution always continues to the TUR loop below. Gate
++		 * on gs101 in code, like the NOP OUT above. Print, verbatim:
++		 * SWEET UFS: POWER CONDITION WLUN rc=%d */
++		if (su.gs101) {
++			static const uint8_t pwr[6] = { 0x1B, 0, 0, 0, 0x10, 0 };
++			uint8_t saved_lun = su.lun;
++			int pwr_rc;
++
++			su.lun = 0xD0;
++			pwr_rc = ufs_scsi(pwr, sizeof(pwr), 0, false);
++			su.lun = saved_lun;
++			printf("SWEET UFS: POWER CONDITION WLUN rc=%d\n", pwr_rc);
++		}
+ 		static const uint8_t tur[6] = { 0x00 };
+ 		/* The first command after the bootloader may report a unit
+ 		 * attention. patch 0375: retry TEST UNIT READY until GOOD,
+@@ -1398,6 +1472,34 @@
+ 		 * first GPT READ(10) (norailsx3h: that read came back
+ 		 * CHECK CONDITION again). */
+ 		(void)ufs_request_sense();
++		/* patch 0378: READ CAPACITY(10) probe on LUN 0 (CDB 0x25,
++		 * 8 data-in bytes, the shim's TUR-then-CAP position) -- the
++		 * only new data-in verb between TUR and GPT, separating
++		 * "all data-in dead" from "only READ(10) dead". Values print
++		 * only at rc==0, as in the shim (the bounce is not zeroed
++		 * before this probe, so failure bytes would be stale); a
++		 * short line carries rc alone. Never gates init. Prints,
++		 * verbatim: SWEET UFS: READ CAPACITY rc=%d last=0x%x blk=0x%x
++		 * (success; blk = 0x1000 expected -- see patch header) and
++		 * SWEET UFS: READ CAPACITY rc=%d (failure). */
++		{
++			static const uint8_t cap10[10] = { 0x25 };
++			const uint8_t *capb = (const uint8_t *)(su.dma + DMA_BOUNCE);
++			int cap_rc = ufs_scsi(cap10, sizeof(cap10), 8, false);
++
++			if (cap_rc == 0) {
++				printf("SWEET UFS: READ CAPACITY rc=%d last=0x%x blk=0x%x\n",
++				    cap_rc,
++				    (unsigned)(((unsigned)capb[0] << 24) |
++				               ((unsigned)capb[1] << 16) |
++				               ((unsigned)capb[2] << 8) | (unsigned)capb[3]),
++				    (unsigned)(((unsigned)capb[4] << 24) |
++				               ((unsigned)capb[5] << 16) |
++				               ((unsigned)capb[6] << 8) | (unsigned)capb[7]));
++			} else {
++				printf("SWEET UFS: READ CAPACITY rc=%d\n", cap_rc);
++			}
++		}
+ 		/* patch 0377: one START STOP UNIT (CDB 0x1B) to spin the
+ 		 * LU up before the first GPT READ(10): byte 1 = 0 (the
+ 		 * LUN travels in UPIU cmd[2] = su.lun, set through
